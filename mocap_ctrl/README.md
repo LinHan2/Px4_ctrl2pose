@@ -1,6 +1,12 @@
-# Jetson 上的动捕定位与 PX4 位置控制
+# 动捕定位与 PX4 位置控制
 
 本目录是独立的 ROS 2 工作空间，面向使用 CMTracker、Jetson 和 PX4 的单台四旋翼。它包含动捕接收、坐标标定、PX4 状态与指令适配、位置外环和台架启动配置。PX4 在飞控上运行，Jetson 通过 MAVROS 与飞控通信。
+
+本机工作空间在 `~/Desktop/UAV/mocap_ctrl`。按下方命令克隆 GitHub 仓库后，工作空间在 `~/Px4_ctrl2pose/mocap_ctrl`。两种路径下都从含有 `src/` 的这一层运行命令。
+
+- 订阅 body5、核对原始数据单位和在 RViz2 中查看刚体，见 [动捕接收说明](MOCAP.md)。
+- 在工作站运行位置外环、PX4 SITL 和 RViz2，见 [本机仿真说明](SIMULATION.md)。
+- 在 Jetson 上接线、配置 MAVROS 和验收 PX4 外部定位融合，见 [Jetson 联调说明](JETSON.md)。本页给出构建、台架启动与实机交接步骤。
 
 | 路径 | 用途 |
 | --- | --- |
@@ -9,6 +15,7 @@
 | `src/mocap_px4/scripts/vehicle_adapter` | 组合飞控状态和世界系速度，管理从监看到实际输出的人工交接 |
 | `src/prometheus_pid`、`src/prometheus_msgs` | 位置控制律和任务消息。姿态输出携带输入任务的 command_id |
 | `src/mocap_px4/config/hardware.yaml`、`flight.rviz` | 机体标定、控制参数，以及米制动捕位姿与 PID 目标的显示 |
+| `src/prometheus_sim`、`sim.launch.py`、`launch_px4_sitl.sh`、`sim.rviz` | 本机仿真的 SIH 桥接、PX4 启动和 RViz2 配置 |
 
 ## 在 Jetson 上构建
 
@@ -19,7 +26,7 @@ cd ~
 git clone https://github.com/LinHan2/Px4_ctrl2pose.git
 cd Px4_ctrl2pose/mocap_ctrl
 source /opt/ros/humble/setup.bash
-rosdep install --from-paths src --ignore-src --rosdistro humble -y
+rosdep install --from-paths src/mocap_px4 src/prometheus_msgs src/prometheus_pid src/vrpn_mocap --ignore-src --rosdistro humble -y
 colcon build --symlink-install --packages-up-to mocap_px4
 source install/local_setup.bash
 colcon test --packages-select prometheus_pid mocap_px4 --return-code-on-test-failure

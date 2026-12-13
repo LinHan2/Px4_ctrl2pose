@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+from collections import deque
+import math
+import os
+import struct
+import time
+
+import numpy as np
+import rclpy
+from geometry_msgs.msg import PoseStamped
+from nav_msgs.msg import Odometry, Path
+from prometheus_msgs.msg import AttitudeTarget, UAVCommand, UAVState
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from scipy.spatial.transform import Rotation
+from sensor_msgs.msg import Imu
+from std_msgs.msg import Bool, Header
+
+os.environ.setdefault("MAVLINK20", "1")
+from pymavlink import mavutil
+
+
+WORLD_ROTATION = Rotation.from_matrix([[0, 1, 0], [1, 0, 0], [0, 0, -1]])
+BODY_ROTATION = Rotation.from_matrix([[1, 0, 0], [0, -1, 0], [0, 0, -1]])
+PX4_SYSTEM = 1
+PX4_COMPONENT = 1
+SIH_QUAD_AUTOSTART = 10040
+OFFBOARD_MODE = 6
+WORLD = "world"
+BODY_FRAME = "uav1/base_link"
+IMU_ACCEL_UPDATED = 0b000111
+IMU_GYRO_UPDATED = 0b111000
+NAN = float("nan")
+
+
+def pose_rotation(quaternion):
+    return Rotation.from_quat([quaternion.x, quaternion.y, quaternion.z, quaternion.w])
+
+
+def from_px4_attitude(wxyz):
+    w, x, y, z = wxyz
+    return WORLD_ROTATION * Rotation.from_quat([x, y, z, w]) * BODY_ROTATION
+
+
+def set_xyz(destination, values):
+    destination.x, destination.y, destination.z = map(float, values)
+
+
+def set_pose(pose, position, rotation):
+    set_xyz(pose.position, position)
+    pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w = map(
+        float, rotation.as_quat()
+    )
+
+
+class SitlBridge(Node):
+    def __init__(self):
+        super().__init__("sitl_bridge")
+        self.vision_source = self.declare_parameter("vision_source", "sih").value
+        if self.vision_source not in {"sih", "topic", "disabled"}:
+            raise ValueError("vision_source must be sih, topic or disabled")
+
+        self.px4 = mavutil.mavlink_connection(
+            "udpin:127.0.0.1:14540", source_system=245, source_component=191
+        )
+        self.truth = mavutil.mavlink_connection("udpin:127.0.0.1:19410")
+        self.datum = None
+        self.truth_received = False
+        self.verified_sih = False
+        self.heartbeat_at = self.position_at = self.orientation_at = -math.inf
+        self.vision_at = -math.inf
+        self.reference_at = self.reference_start = self.last_pose_at = -math.inf
+        self.last_param_request = self.last_heartbeat_sent = self.last_mode_request = -math.inf
+        self.last_path_sent = -math.inf
+        self.start_deadline = -math.inf
+        self.mode = ""
+        self.armed = False
+        self.landing = False
+        self.controlling = False
+        self.position = self.velocity = self.angular_velocity = np.zeros(3)
+        self.rotation = Rotation.identity()
+        self.attitude_target = None
+        self.trace = deque(maxlen=600)
+        self.last_vision_stamp = -1
+
+        self.state_pub = self.create_publisher(UAVState, "prometheus/state", 10)
+        self.odom_pub = self.create_publisher(Odometry, "prometheus/odom", 10)
+        self.path_pub = self.create_publisher(Path, "prometheus/trajectory", 10)
+        self.truth_pub = self.create_publisher(PoseStamped, "prometheus/sim_truth", 10)
+        self.landed_pub = self.create_publisher(Bool, "prometheus/landed", 10)
+        self.imu_pub = self.create_publisher(Imu, "prometheus/imu", qos_profile_sensor_data)
+        self.applied_pub = self.create_publisher(
+            AttitudeTarget, "prometheus/attitude_applied", qos_profile_sensor_data
+        )
+        self.create_subscription(UAVCommand, "prometheus/command", self.on_command, 10)
+        self.create_subscription(
+            AttitudeTarget, "prometheus/attitude_target", self.on_attitude_target, 10
+        )
+        if self.vision_source == "topic":
+            self.create_subscription(
+                PoseStamped, "prometheus/vision_pose", self.on_vision_topic, qos_profile_sensor_data
+            )
+        self.create_timer(0.02, self.update)
+        self.get_logger().info(f"Listening for local PX4 SIH. Vision source is {self.vision_source}.")
+
+    def connected(self, now):
+        return self.verified_sih and now - self.heartbeat_at < 2.5
+
+    def odom_valid(self, now):
+        return (
+            self.connected(now) and now - min(self.position_at, self.orientation_at) < 0.5
+            and (self.vision_source == "disabled" or now - self.vision_at < 0.25)
+        )
+
+    def read_px4(self, now):
+        latest_imu = None
+        for _ in range(256):
+            msg = self.px4.recv_match()
+            if msg is None:
+                break
+            if (msg.get_srcSystem(), msg.get_srcComponent()) != (PX4_SYSTEM, PX4_COMPONENT):
+                continue
+
+            kind = msg.get_type()
+            if kind == "HEARTBEAT" and msg.autopilot == mavutil.mavlink.MAV_AUTOPILOT_PX4:
+                self.heartbeat_at = now
+                main_mode = (msg.custom_mode >> 16) & 0xFF
+                mode = "OFFBOARD" if main_mode == OFFBOARD_MODE else mavutil.mode_string_v10(msg)
+                armed = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+                if (mode, armed) != (self.mode, self.armed):
+                    self.get_logger().info(f"PX4 {mode}, armed={armed}")
+                if self.armed and (not armed or mode != "OFFBOARD"):
+                    self.controlling = False
+                    self.start_deadline = -math.inf
+                elif armed and mode == "OFFBOARD" and now <= self.start_deadline:
+                    self.controlling = True
+                self.mode, self.armed = mode, armed
+            elif kind == "PARAM_VALUE" and msg.param_id == "SYS_AUTOSTART":
+                # Verify the built-in SIH quadrotor airframe before sending vehicle commands.
+                if (
+                    msg.param_type == mavutil.mavlink.MAV_PARAM_TYPE_INT32
+                    and struct.unpack("<i", struct.pack("<f", msg.param_value))[0] == SIH_QUAD_AUTOSTART
+                    and not self.verified_sih
+                ):
+                    self.get_logger().info("Confirmed PX4 SIH quadrotor airframe 10040.")
+                    self.verified_sih = True
+            elif kind == "LOCAL_POSITION_NED":
+                values = [msg.x, msg.y, msg.z, msg.vx, msg.vy, msg.vz]
+                if np.isfinite(values).all():
+                    self.position = WORLD_ROTATION.apply(values[:3])
+                    self.velocity = WORLD_ROTATION.apply(values[3:])
+                    self.position_at = now
+            elif kind == "ATTITUDE_QUATERNION":
+                q = [msg.q1, msg.q2, msg.q3, msg.q4]
+                if np.isfinite(q).all() and 0.5 < np.linalg.norm(q) < 1.5:
+                    self.rotation = from_px4_attitude(q)
+                    self.angular_velocity = BODY_ROTATION.apply(
+                        [msg.rollspeed, msg.pitchspeed, msg.yawspeed]
+                    )
+                    self.orientation_at = now
+            elif kind == "HIGHRES_IMU" and msg.fields_updated & IMU_ACCEL_UPDATED == IMU_ACCEL_UPDATED:
+                if np.isfinite([msg.xacc, msg.yacc, msg.zacc]).all():
+                    # Retain only the newest valid sample when multiple packets arrive in one tick.
+                    latest_imu = msg, self.get_clock().now().to_msg()
+            elif (
+                kind == "EXTENDED_SYS_STATE"
+                and msg.landed_state != mavutil.mavlink.MAV_LANDED_STATE_UNDEFINED
+            ):
+                self.landed_pub.publish(Bool(
+                    data=msg.landed_state == mavutil.mavlink.MAV_LANDED_STATE_ON_GROUND
+                ))
+            elif kind == "COMMAND_ACK" and msg.result not in {
+                mavutil.mavlink.MAV_RESULT_ACCEPTED, mavutil.mavlink.MAV_RESULT_IN_PROGRESS,
+            }:
+                self.get_logger().warning(f"PX4 command {msg.command}: result {msg.result}")
+
+        if latest_imu is not None and self.connected(now):
+            self.publish_imu(*latest_imu)
+
+    def publish_imu(self, sample, stamp):
+        imu = Imu()
+        imu.header = Header(stamp=stamp, frame_id=BODY_FRAME)
+        imu.orientation_covariance[0] = -1.0
+        # HIGHRES_IMU is body FRD. Preserve specific force when rotating into FLU.
+        set_xyz(imu.linear_acceleration, BODY_ROTATION.apply([sample.xacc, sample.yacc, sample.zacc]))
+        gyro = [sample.xgyro, sample.ygyro, sample.zgyro]
+        if sample.fields_updated & IMU_GYRO_UPDATED == IMU_GYRO_UPDATED and np.isfinite(gyro).all():
+            set_xyz(imu.angular_velocity, BODY_ROTATION.apply(gyro))
+        else:
+            imu.angular_velocity_covariance[0] = -1.0
+        self.imu_pub.publish(imu)
+
+    def read_sih_truth(self):
+        latest = None
+        for _ in range(64):
+            msg = self.truth.recv_match()
+            if msg is None:
+                break
+            if msg.get_type() == "HIL_STATE_QUATERNION":
+                latest = msg
+        if latest is None:
+            return
+
+        latitude = math.radians(latest.lat * 1e-7)
+        longitude = math.radians(latest.lon * 1e-7)
+        height = latest.alt * 0.001
+        if self.datum is None:
+            self.datum = latitude, longitude, height
+        lat0, lon0, height0 = self.datum
+        earth_radius = 6_378_137.0
+        position = [
+            earth_radius * math.cos(lat0) * (longitude - lon0),
+            earth_radius * (latitude - lat0),
+            height - height0,
+        ]
+        rotation = from_px4_attitude(latest.attitude_quaternion)
+        pose = PoseStamped()
+        pose.header.frame_id = WORLD
+        pose.header.stamp = self.get_clock().now().to_msg()
+        set_pose(pose.pose, position, rotation)
+        self.truth_pub.publish(pose)
+        if not self.truth_received:
+            self.truth_received = True
+            self.get_logger().info("Receiving independent SIH ground truth.")
+        if self.vision_source == "sih" and self.connected(time.monotonic()):
+            ned = WORLD_ROTATION.apply(position)
+            # SIH supplies an independent, quantized ground-truth velocity in NED cm/s.
+            # The external PoseStamped input is handled separately and never invents velocity.
+            now = self.get_clock().now().nanoseconds
+            self.px4.mav.odometry_send(
+                now // 1_000,
+                mavutil.mavlink.MAV_FRAME_LOCAL_NED,
+                mavutil.mavlink.MAV_FRAME_LOCAL_NED,
+                *ned, list(latest.attitude_quaternion),
+                latest.vx * 0.01, latest.vy * 0.01, latest.vz * 0.01,
+                latest.rollspeed, latest.pitchspeed, latest.yawspeed,
+                [NAN] + [0.0] * 20, [NAN] + [0.0] * 20,
+                0, mavutil.mavlink.MAV_ESTIMATOR_TYPE_VISION, 100,
+            )
+            self.vision_at = time.monotonic()
+
+    def on_vision_topic(self, pose):
+        if not self.connected(time.monotonic()) or pose.header.frame_id != WORLD:
+            return
+        stamp = pose.header.stamp.sec * 1_000_000_000 + pose.header.stamp.nanosec
+        age = self.get_clock().now().nanoseconds - stamp
+        position = [pose.pose.position.x, pose.pose.position.y, pose.pose.position.z]
+        quaternion = pose.pose.orientation
+        values = position + [quaternion.x, quaternion.y, quaternion.z, quaternion.w]
+        if (
+            stamp <= self.last_vision_stamp or not -50_000_000 <= age <= 200_000_000
+            or not np.isfinite(values).all() or not 0.5 < np.linalg.norm(values[3:]) < 1.5
+        ):
+            return
+        self.last_vision_stamp = stamp
+        ned = WORLD_ROTATION.apply(position)
+        roll, pitch, yaw = (WORLD_ROTATION * pose_rotation(quaternion) * BODY_ROTATION).as_euler("xyz")
+        self.px4.mav.vision_position_estimate_send(
+            stamp // 1_000, *ned, roll, pitch, yaw, [NAN] + [0.0] * 20, 0
+        )
+        self.vision_at = time.monotonic()
+
+    def on_attitude_target(self, target):
+        now = time.monotonic()
+        values = [target.roll, target.pitch, target.yaw, target.throttle]
+        if not np.isfinite(values).all() or not 0 <= target.throttle <= 1:
+            return
+        if now - self.reference_at > 0.25:
+            self.reference_start = now
+        self.reference_at = now
+        self.attitude_target = target
+
+    def on_command(self, command):
+        now = time.monotonic()
+        if command.agent_cmd == UAVCommand.LAND:
+            self.start_deadline = -math.inf
+            self.controlling = False
+            if self.connected(now) and self.armed:
+                self.landing = True
+                self.last_mode_request = -math.inf
+            return
+        if (
+            command.agent_cmd == UAVCommand.INIT_POS_HOVER
+            and command.control_level == UAVCommand.DEFAULT_CONTROL
+            and not self.armed and not self.landing and self.odom_valid(now)
+        ):
+            self.start_deadline = now + 12.0
+            self.last_mode_request = -math.inf
+            self.reference_at = -math.inf
+
+    def command_long(self, command, *parameters):
+        self.px4.mav.command_long_send(PX4_SYSTEM, PX4_COMPONENT, command, 0, *parameters)
+
+    def control(self, now):
+        if not self.connected(now):
+            return
+        if self.landing:
+            if not self.armed:
+                self.landing = False
+            elif now - self.last_mode_request > 1.0 and "LAND" not in self.mode:
+                self.command_long(mavutil.mavlink.MAV_CMD_NAV_LAND, 0, 0, 0, NAN, NAN, NAN, NAN)
+                self.last_mode_request = now
+            return
+        if not self.odom_valid(now) or now - self.reference_at > 0.25:
+            return
+        if not self.controlling and now > self.start_deadline:
+            return
+        reference = self.attitude_target
+        attitude = Rotation.from_euler("xyz", [reference.roll, reference.pitch, reference.yaw])
+        x, y, z, w = (WORLD_ROTATION * attitude * BODY_ROTATION).as_quat()
+        throttle = float(np.float32(reference.throttle))
+        self.px4.mav.set_attitude_target_send(
+            int(now * 1000) & 0xFFFFFFFF,
+            PX4_SYSTEM,
+            PX4_COMPONENT,
+            0b111,
+            [w, x, y, z],
+            0.0, 0.0, 0.0,
+            throttle,
+        )
+        self.applied_pub.publish(AttitudeTarget(
+            header=Header(stamp=self.get_clock().now().to_msg(), frame_id=reference.header.frame_id),
+            roll=reference.roll, pitch=reference.pitch, yaw=reference.yaw, throttle=throttle,
+            command_id=reference.command_id,
+        ))
+        if (
+            not self.armed and now <= self.start_deadline
+            and now - self.reference_start > 1.2 and now - self.last_mode_request > 1.0
+        ):
+            if self.mode == "OFFBOARD":
+                self.command_long(mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 1, 0, 0, 0, 0, 0, 0)
+            else:
+                self.command_long(
+                    mavutil.mavlink.MAV_CMD_DO_SET_MODE,
+                    mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, OFFBOARD_MODE, 0, 0, 0, 0, 0,
+                )
+            self.last_mode_request = now
+
+    def publish_state(self, now):
+        state = UAVState()
+        state.header.frame_id = WORLD
+        state.header.stamp = self.get_clock().now().to_msg()
+        state.uav_id = 1
+        state.connected = self.connected(now)
+        state.odom_valid = self.odom_valid(now)
+        state.mode = self.mode
+        state.armed = self.armed
+        state.location_source = UAVState.FAKE_ODOM
+        state.position = self.position.tolist()
+        state.velocity = self.velocity.tolist()
+        state.attitude = self.rotation.as_euler("xyz").tolist()
+        state.attitude_rate = self.angular_velocity.tolist()
+        state.attitude_q.x, state.attitude_q.y, state.attitude_q.z, state.attitude_q.w = map(
+            float, self.rotation.as_quat()
+        )
+        self.state_pub.publish(state)
+        if not state.odom_valid or self.position_at == self.last_pose_at:
+            return
+        self.last_pose_at = self.position_at
+        odom = Odometry()
+        odom.header = state.header
+        odom.child_frame_id = BODY_FRAME
+        set_pose(odom.pose.pose, self.position, self.rotation)
+        set_xyz(odom.twist.twist.linear, self.rotation.inv().apply(self.velocity))
+        set_xyz(odom.twist.twist.angular, self.angular_velocity)
+        self.odom_pub.publish(odom)
+        if now - self.last_path_sent >= 0.1:
+            point = PoseStamped()
+            point.header, point.pose = odom.header, odom.pose.pose
+            self.trace.append(point)
+            path = Path()
+            path.header, path.poses = odom.header, list(self.trace)
+            self.path_pub.publish(path)
+            self.last_path_sent = now
+
+    def update(self):
+        now = time.monotonic()
+        self.read_px4(now)
+        if now - self.heartbeat_at < 2.5:
+            if not self.verified_sih and now - self.last_param_request > 1.0:
+                self.px4.mav.param_request_read_send(PX4_SYSTEM, PX4_COMPONENT, b"SYS_AUTOSTART", -1)
+                self.last_param_request = now
+            if now - self.last_heartbeat_sent > 1.0:
+                self.px4.mav.heartbeat_send(
+                    mavutil.mavlink.MAV_TYPE_ONBOARD_CONTROLLER,
+                    mavutil.mavlink.MAV_AUTOPILOT_INVALID, 0, 0,
+                    mavutil.mavlink.MAV_STATE_ACTIVE,
+                )
+                self.last_heartbeat_sent = now
+        self.read_sih_truth()
+        self.publish_state(now)
+        self.control(now)
+
+
+def main():
+    rclpy.init()
+    bridge = SitlBridge()
+    try:
+        rclpy.spin(bridge)
+    except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
+        pass
+    finally:
+        bridge.px4.close()
+        bridge.truth.close()
+        bridge.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == "__main__":
+    main()

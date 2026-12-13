@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Exercise the controller through the Prometheus command topic in PX4 SIH."""
+
+import math
+import time
+
+import rclpy
+from geometry_msgs.msg import PoseStamped
+from prometheus_msgs.msg import UAVCommand, UAVState
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from std_msgs.msg import Bool
+
+
+class Demo(Node):
+    def __init__(self):
+        super().__init__("prometheus_sim_demo")
+        self.height = self.declare_parameter("takeoff_height", 0.8).value
+        self.publisher = self.create_publisher(UAVCommand, "/uav1/prometheus/command", 10)
+        self.create_subscription(
+            UAVState, "/uav1/prometheus/state", self.on_state, qos_profile_sensor_data
+        )
+        self.create_subscription(
+            PoseStamped, "/uav1/prometheus/sim_truth", self.on_truth, qos_profile_sensor_data
+        )
+        self.create_subscription(Bool, "/uav1/prometheus/landed", self.on_landed, 10)
+        self.state = None
+        self.state_at = -math.inf
+        self.truth = None
+        self.truth_at = -math.inf
+        self.landed = False
+        self.landed_at = -math.inf
+        self.command_id = int(time.time())
+        self.started = False
+
+    def on_state(self, message):
+        self.state = message
+        self.state_at = time.monotonic()
+
+    def on_truth(self, message):
+        position = message.pose.position
+        self.truth = [position.x, position.y, position.z]
+        self.truth_at = time.monotonic()
+
+    def truth_near(self, position, tolerance):
+        return time.monotonic() - self.truth_at < 0.25 and math.dist(self.truth, position) < tolerance
+
+    def on_landed(self, message):
+        self.landed = message.data
+        self.landed_at = time.monotonic()
+
+    def on_ground(self):
+        return self.landed and time.monotonic() - self.landed_at < 1.0
+
+    def send(self, kind, position=None, yaw=0.0):
+        self.command_id += 1
+        command = UAVCommand()
+        command.header.stamp = self.get_clock().now().to_msg()
+        command.header.frame_id = "world"
+        command.command_id = self.command_id
+        command.agent_cmd = kind
+        command.move_mode = UAVCommand.XYZ_POS
+        if position is not None:
+            command.position_ref = position
+            command.yaw_ref = yaw
+        self.publisher.publish(command)
+
+    def wait_for(self, description, predicate, timeout, hold=0.0):
+        end = time.monotonic() + timeout
+        first_match = None
+        while time.monotonic() < end:
+            rclpy.spin_once(self, timeout_sec=0.1)
+            now = time.monotonic()
+            if self.state is not None and now - self.state_at < 0.5 and predicate(self.state):
+                first_match = now if first_match is None else first_match
+                if now - first_match >= hold:
+                    return
+            else:
+                first_match = None
+        details = "no telemetry"
+        if self.state is not None:
+            coordinates = ", ".join(f"{value:.2f}" for value in self.state.position)
+            details = f"{self.state.mode}, armed={self.state.armed}, xyz=({coordinates})"
+        if self.truth is not None:
+            coordinates = ", ".join(f"{value:.2f}" for value in self.truth)
+            details += f", sim_truth=({coordinates})"
+        raise RuntimeError(f"Timed out waiting for {description}: {details}")
+
+    def run(self):
+        self.wait_for(
+            "disarmed PX4 with valid odometry and both command subscribers",
+            lambda s: s.connected and s.odom_valid and not s.armed
+            and self.on_ground()
+            and time.monotonic() - self.truth_at < 0.25
+            and self.publisher.get_subscription_count() >= 2,
+            timeout=30, hold=1.0,
+        )
+        x, y, z = self.state.position
+        truth_x, truth_y, truth_z = self.truth
+        yaw = float(self.state.attitude[2])
+        hover = [x, y, z + self.height]
+        waypoint = [x + 0.60, y + 0.40, hover[2]]
+        true_hover = [truth_x, truth_y, truth_z + self.height]
+        true_waypoint = [truth_x + 0.60, truth_y + 0.40, true_hover[2]]
+
+        self.get_logger().info(f"Starting simulated takeoff to {self.height:.2f} m above origin.")
+        self.started = True
+        self.send(UAVCommand.INIT_POS_HOVER)
+        self.wait_for(
+            "takeoff and stable hover",
+            lambda s: s.armed and s.odom_valid and s.mode == "OFFBOARD"
+            and math.dist(s.position, hover) < 0.15 and self.truth_near(true_hover, 0.20),
+            timeout=45, hold=1.0,
+        )
+        self.get_logger().info("Hover reached. Sending one ENU waypoint.")
+        self.send(UAVCommand.MOVE, waypoint, yaw)
+        self.wait_for(
+            "waypoint hold",
+            lambda s: s.armed and s.odom_valid and math.dist(s.position, waypoint) < 0.15
+            and self.truth_near(true_waypoint, 0.20),
+            timeout=45, hold=1.0,
+        )
+        self.get_logger().info("Waypoint reached. Requesting PX4 landing.")
+        self.send(UAVCommand.LAND)
+        self.wait_for(
+            "landing and disarm",
+            lambda s: not s.armed and self.on_ground()
+            and self.truth_near([true_waypoint[0], true_waypoint[1], truth_z], 0.40)
+            and abs(self.truth[2] - truth_z) < 0.22,
+            timeout=25, hold=1.0,
+        )
+        self.started = False
+        self.get_logger().info("PASS: simulated takeoff, hover, waypoint, landing and disarm.")
+
+
+def main():
+    rclpy.init()
+    demo = Demo()
+    try:
+        demo.run()
+        return 0
+    except (KeyboardInterrupt, RuntimeError) as error:
+        demo.get_logger().error(str(error) or "Demo interrupted.")
+        if demo.started and rclpy.ok():
+            demo.send(UAVCommand.LAND)
+            rclpy.spin_once(demo, timeout_sec=0.2)
+        return 1
+    finally:
+        demo.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
