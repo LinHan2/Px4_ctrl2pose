@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""Connect the position controller to an ENU/FLU MAVROS instance."""
+
+import math
+from collections import deque
+from time import monotonic
+
+import rclpy
+from geometry_msgs.msg import PoseStamped, Quaternion, TwistStamped
+from mavros_msgs.msg import AttitudeTarget as MavAttitude
+from mavros_msgs.msg import EstimatorStatus, State
+from prometheus_msgs.msg import AttitudeTarget, UAVCommand, UAVState
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from std_srvs.srv import SetBool
+
+
+def stamp_ns(message):
+    stamp = message.header.stamp
+    return stamp.sec * 1_000_000_000 + stamp.nanosec
+
+
+def xyz(vector):
+    return [vector.x, vector.y, vector.z]
+
+
+def angles(q):
+    x, y, z, w = q.x, q.y, q.z, q.w
+    return [
+        math.atan2(2 * (w*x + y*z), 1 - 2 * (x*x + y*y)),
+        math.asin(max(-1.0, min(1.0, 2 * (w*y - z*x)))),
+        math.atan2(2 * (w*z + x*y), 1 - 2 * (y*y + z*z)),
+    ]
+
+
+def quaternion(roll, pitch, yaw):
+    sr, sp, sy = [math.sin(a / 2) for a in (roll, pitch, yaw)]
+    cr, cp, cy = [math.cos(a / 2) for a in (roll, pitch, yaw)]
+    return Quaternion(x=sr*cp*cy - cr*sp*sy, y=cr*sp*cy + sr*cp*sy,
+                      z=cr*cp*sy - sr*sp*cy, w=cr*cp*cy + sr*sp*sy)
+
+
+def pose_ok(message, frame):
+    q = message.pose.orientation
+    return (message.header.frame_id == frame and all(map(math.isfinite, xyz(message.pose.position)))
+            and abs(math.hypot(q.x, q.y, q.z, q.w) - 1.0) < 0.001)
+
+
+def estimate_ok(status):
+    return (status.attitude_status_flag and status.velocity_horiz_status_flag
+            and status.velocity_vert_status_flag and status.pos_vert_abs_status_flag
+            and (status.pos_horiz_rel_status_flag or status.pos_horiz_abs_status_flag)
+            and not status.const_pos_mode_status_flag and not status.accel_error_status_flag)
+
+
+class VehicleAdapter(Node):
+    def __init__(self):
+        super().__init__('vehicle_adapter')
+        mavros = self.declare_parameter('mavros_ns', '/mavros').value.rstrip('/')
+        self.mavros_frame = self.declare_parameter('mavros_frame', 'map').value
+        self.world = self.declare_parameter('world_frame', 'world').value
+        self.allow_output = self.declare_parameter('allow_output', False).value
+        self.aligned = self.declare_parameter('world_alignment_confirmed', False).value
+        self.inputs = {}
+        self.enabled_at = None
+        self.prestream_deadline = 0.0
+        self.in_offboard = False
+        self.accepted_ids = deque(maxlen=64)
+        self.trajectory_deadline = None
+        self.last_id = 0
+        self.last_output = None
+        self.last_target_stamp = 0
+        self.state_pub = self.create_publisher(UAVState, 'prometheus/state', 10)
+        self.command_pub = self.create_publisher(UAVCommand, 'prometheus/controller_command', 10)
+        self.setpoint_pub = None
+        if self.allow_output:
+            self.setpoint_pub = self.create_publisher(MavAttitude, mavros + '/setpoint_raw/attitude', 10)
+        qos = qos_profile_sensor_data
+        for key, msg_type, topic in (
+                ('heartbeat', State, mavros + '/state'),
+                ('estimator', EstimatorStatus, mavros + '/estimator_status'),
+                ('pose', PoseStamped, mavros + '/local_position/pose'),
+                ('velocity', TwistStamped, mavros + '/local_position/velocity_local'),
+                ('vision', PoseStamped, 'prometheus/vision_pose')):
+            self.create_subscription(msg_type, topic, lambda msg, k=key: self.receive(k, msg), qos)
+        self.create_subscription(UAVCommand, 'prometheus/command', self.command, 10)
+        self.create_subscription(AttitudeTarget, 'prometheus/attitude_target', self.attitude, 10)
+        self.create_service(SetBool, '~/enable_output', self.enable)
+        self.create_timer(0.02, self.tick)
+
+    def now_ns(self):
+        return self.get_clock().now().nanoseconds
+
+    def receive(self, key, msg):
+        previous = self.inputs.get(key)
+        if previous and stamp_ns(msg) < stamp_ns(previous):
+            return
+        self.inputs[key] = msg
+        if self.enabled_at is not None:
+            self.check_session(self.make_state())
+
+    def fresh(self, key, timeout):
+        msg = self.inputs.get(key)
+        if msg is None:
+            return None
+        stamp = stamp_ns(msg)
+        return msg if stamp > 0 and 0 <= self.now_ns() - stamp <= timeout * 1e9 else None
+
+    def make_state(self):
+        state = UAVState()
+        state.header.stamp = self.get_clock().now().to_msg()
+        state.header.frame_id = self.world
+        state.uav_id = 1
+        state.location_source = UAVState.MOCAP
+        heartbeat = self.fresh('heartbeat', 2.5)
+        if heartbeat is not None:
+            state.connected, state.armed, state.mode = heartbeat.connected, heartbeat.armed, heartbeat.mode
+        est = self.fresh('estimator', 3.0)
+        pose = self.fresh('pose', 0.3)
+        velocity = self.fresh('velocity', 0.3)
+        vision = self.fresh('vision', 0.3)
+        if (pose is None or not pose_ok(pose, self.mavros_frame) or velocity is None
+                or velocity.header.frame_id != self.mavros_frame
+                or not all(map(math.isfinite, xyz(velocity.twist.linear)))):
+            return state
+        state.position = xyz(pose.pose.position)
+        state.velocity = xyz(velocity.twist.linear)
+        state.attitude_q = pose.pose.orientation
+        state.attitude = angles(state.attitude_q)
+        state.odom_valid = (state.connected and est is not None and estimate_ok(est)
+                            and vision is not None and pose_ok(vision, self.world)
+                            and abs(stamp_ns(pose) - stamp_ns(velocity)) <= 100_000_000)
+        return state
+
+    def revoke(self, reason):
+        if self.enabled_at is not None:
+            self.get_logger().warning('Setpoint output stopped: ' + reason)
+        self.enabled_at = self.last_output = self.trajectory_deadline = None
+        self.accepted_ids.clear()
+        self.in_offboard = False
+
+    def check_session(self, state):
+        if self.enabled_at is None:
+            return False
+        now = monotonic()
+        if not state.armed or not state.odom_valid:
+            self.revoke('flight state invalid or vehicle disarmed')
+        elif self.last_output is not None and now - self.last_output > 0.25:
+            self.revoke('controller output timed out')
+        elif self.trajectory_deadline is not None and now > self.trajectory_deadline:
+            self.revoke('trajectory reference timed out')
+        elif state.mode == 'OFFBOARD' and self.accepted_ids and self.last_output is not None:
+            self.in_offboard = True
+        elif self.in_offboard or state.mode != 'POSCTL' or now >= self.prestream_deadline:
+            self.revoke('pilot mode changed or handover timed out')
+        return self.enabled_at is not None
+
+    def enable(self, request, response):
+        if not request.data:
+            self.revoke('operator request')
+            response.success, response.message = True, 'Setpoint output disabled'
+            return response
+        if self.enabled_at is not None:
+            response.message = 'Session already enabled'
+            response.success = True
+            return response
+        state = self.make_state()
+        if not (self.allow_output and self.aligned and state.odom_valid and state.armed
+                and state.mode == 'POSCTL'):
+            response.message = 'Requires output and frame alignment confirmed, valid odometry and armed POSCTL'
+            return response
+        self.enabled_at = self.now_ns()
+        self.prestream_deadline = monotonic() + 10.0
+        response.success = True
+        response.message = 'Send a new CURRENT_POS_HOVER, then select OFFBOARD within 10 seconds'
+        return response
+
+    def command(self, msg):
+        if msg.agent_cmd == UAVCommand.LAND or msg.control_level == UAVCommand.EXIT_ABSOLUTE_CONTROL:
+            self.revoke('LAND or control release')
+            self.command_pub.publish(UAVCommand(agent_cmd=UAVCommand.LAND))
+            return
+        state = self.make_state()
+        enabled = self.check_session(state)
+        now = self.now_ns()
+        if (not state.odom_valid or msg.control_level != UAVCommand.DEFAULT_CONTROL
+                or msg.header.frame_id != self.world or not 0 <= now - stamp_ns(msg) <= 300_000_000
+                or msg.command_id <= self.last_id):
+            return
+        if msg.agent_cmd == UAVCommand.MOVE:
+            if msg.move_mode not in (UAVCommand.XYZ_POS, UAVCommand.TRAJECTORY):
+                return
+            if not all(map(math.isfinite, [*msg.position_ref, *msg.velocity_ref,
+                                           *msg.acceleration_ref, msg.yaw_ref])):
+                return
+        elif msg.agent_cmd not in (UAVCommand.CURRENT_POS_HOVER, UAVCommand.INIT_POS_HOVER):
+            return
+        if enabled:
+            if stamp_ns(msg) <= self.enabled_at:
+                return
+            if not self.in_offboard and (self.accepted_ids
+                                         or msg.agent_cmd != UAVCommand.CURRENT_POS_HOVER):
+                return
+            if msg.agent_cmd == UAVCommand.MOVE and msg.move_mode == UAVCommand.TRAJECTORY:
+                if self.trajectory_deadline is None:
+                    self.accepted_ids.clear()
+                self.trajectory_deadline = monotonic() + (stamp_ns(msg) + 300_000_000 - now) / 1e9
+            else:
+                self.trajectory_deadline = None
+                self.accepted_ids.clear()
+            self.accepted_ids.append(msg.command_id)
+        self.last_id = msg.command_id
+        self.command_pub.publish(msg)
+
+    def attitude(self, msg):
+        if self.enabled_at is None or not self.check_session(self.make_state()):
+            return
+        stamp = stamp_ns(msg)
+        # A fast reference stream can advance one command while the PID is computing.
+        # Accept fresh outputs from this authorized session, including that in-flight command.
+        if (msg.command_id not in self.accepted_ids
+                or msg.header.frame_id != self.world
+                or stamp <= max(self.last_target_stamp, self.enabled_at)
+                or not 0 <= self.now_ns() - stamp <= 150_000_000):
+            return
+        if (not all(map(math.isfinite, [msg.roll, msg.pitch, msg.yaw, msg.throttle]))
+                or not 0.0 <= msg.throttle <= 1.0):
+            self.revoke('invalid attitude command')
+            return
+        target = MavAttitude()
+        target.header = msg.header
+        target.orientation = quaternion(msg.roll, msg.pitch, msg.yaw)
+        target.type_mask = target.IGNORE_ROLL_RATE | target.IGNORE_PITCH_RATE | target.IGNORE_YAW_RATE
+        target.thrust = msg.throttle
+        self.setpoint_pub.publish(target)
+        self.last_target_stamp = stamp
+        self.last_output = monotonic()
+
+    def tick(self):
+        state = self.make_state()
+        self.check_session(state)
+        self.state_pub.publish(state)
+
+
+def main():
+    rclpy.init()
+    node = VehicleAdapter()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    main()

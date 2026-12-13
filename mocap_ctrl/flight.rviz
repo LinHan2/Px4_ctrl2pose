@@ -1,0 +1,88 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+  - Class: rviz_common/Views
+    Name: Views
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Ground grid (0.25 m)
+      Enabled: true
+      Value: true
+      Alpha: 0.45
+      Color: 102; 121; 139
+      Cell Size: 0.25
+      Plane Cell Count: 16
+      Plane: XY
+      Reference Frame: <Fixed Frame>
+      Line Style:
+        Value: Lines
+    - Class: rviz_default_plugins/Pose
+      Name: Calibrated motion capture
+      Enabled: true
+      Value: true
+      Shape: Axes
+      Alpha: 0.95
+      Color: 64; 205; 236
+      Shaft Length: 0.16
+      Shaft Radius: 0.022
+      Head Length: 0.10
+      Head Radius: 0.045
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Best Effort
+        Value: /uav1/prometheus/vision_pose
+    - Class: rviz_default_plugins/Pose
+      Name: Position target
+      Enabled: true
+      Value: true
+      Shape: Arrow
+      Alpha: 0.95
+      Color: 246; 155; 70
+      Shaft Length: 0.16
+      Shaft Radius: 0.022
+      Head Length: 0.10
+      Head Radius: 0.045
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Best Effort
+        Value: /uav1/prometheus/target
+  Enabled: true
+  Global Options:
+    Background Color: 27; 34; 43
+    Fixed Frame: world
+    Frame Rate: 30
+  Name: root
+  Tools:
+    - Class: rviz_default_plugins/Interact
+      Hide Inactive Objects: true
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/FocusCamera
+  Transformation:
+    Current:
+      Class: rviz_common/Identity
+  Value: true
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Distance: 4.7
+      Focal Point:
+        X: 0.35
+        Y: 0.25
+        Z: 0.45
+      Name: Current View
+      Near Clip Distance: 0.01
+      Pitch: 0.65
+      Target Frame: <Fixed Frame>
+      Yaw: 0.85
+    Saved: ~
+Window Geometry:
+  Height: 820
+  Width: 1260
+  X: 90
+  Y: 75

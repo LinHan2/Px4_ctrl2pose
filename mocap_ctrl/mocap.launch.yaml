@@ -1,0 +1,22 @@
+launch:
+- arg:
+    name: server
+    description: CMTracker 主机的局域网 IP
+- arg:
+    name: port
+    default: "3883"
+
+- node:
+    pkg: vrpn_mocap
+    exec: client_node
+    namespace: vrpn_mocap
+    name: vrpn_mocap_client_node
+    param:
+    - name: server
+      value: "$(var server)"
+    - name: port
+      value: "$(var port)"
+    - name: multi_sensor
+      value: true
+    - name: sensor_data_qos
+      value: true

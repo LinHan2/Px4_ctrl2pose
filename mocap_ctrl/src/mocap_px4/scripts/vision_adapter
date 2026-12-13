@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Convert a tracked marker pose to a calibrated ENU/FLU aircraft pose."""
+
+import math
+
+from geometry_msgs.msg import PoseStamped
+import numpy as np
+import rclpy
+from rcl_interfaces.msg import ParameterDescriptor
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from scipy.spatial.transform import Rotation
+
+
+def vector(values, size):
+    result = np.asarray(values, dtype=float)
+    if result.shape != (size,) or not np.isfinite(result).all():
+        raise ValueError(f"Expected {size} finite components")
+    return result
+
+
+def rotation(xyzw):
+    q = vector(xyzw, 4)
+    if abs(np.linalg.norm(q) - 1.0) > 0.05:
+        raise ValueError("Expected a unit quaternion in x, y, z, w order")
+    return Rotation.from_quat(q)
+
+
+class PoseConverter:
+    def __init__(self, raw_frame, world_frame, position_scale, world_from_mocap_xyz_m,
+                 world_from_mocap_xyzw, marker_from_body_xyz_m, marker_from_body_xyzw,
+                 max_age_s):
+        if not raw_frame or not world_frame:
+            raise ValueError("Frame names must be nonempty")
+        if not math.isfinite(position_scale) or position_scale <= 0:
+            raise ValueError("position_scale must be finite and positive")
+        if not math.isfinite(max_age_s) or max_age_s <= 0:
+            raise ValueError("max_age_s must be finite and positive")
+        self.raw_frame = raw_frame
+        self.world_frame = world_frame
+        self.scale = position_scale
+        self.world_translation = vector(world_from_mocap_xyz_m, 3)
+        self.world_rotation = rotation(world_from_mocap_xyzw)
+        self.mount_translation = vector(marker_from_body_xyz_m, 3)
+        self.mount_rotation = rotation(marker_from_body_xyzw)
+        self.max_age_ns = int(max_age_s * 1e9)
+        self.last_stamp_ns = 0
+        self.last_now_ns = 0
+
+    def convert(self, msg, now_ns):
+        if now_ns < self.last_now_ns:
+            self.last_stamp_ns = 0
+        self.last_now_ns = now_ns
+        if msg.header.frame_id != self.raw_frame:
+            raise ValueError(f"Unexpected raw frame {msg.header.frame_id!r}")
+        stamp = msg.header.stamp
+        stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
+        if stamp_ns <= self.last_stamp_ns or not 0 <= now_ns - stamp_ns <= self.max_age_ns:
+            raise ValueError("Missing, duplicate, out-of-order, future or stale pose stamp")
+        p, q = msg.pose.position, msg.pose.orientation
+        marker_p = vector([p.x, p.y, p.z], 3) * self.scale
+        marker_r = rotation([q.x, q.y, q.z, q.w])
+        # T_world_body = T_world_mocap * T_mocap_marker * T_marker_body.
+        body_p = self.world_translation + self.world_rotation.apply(
+            marker_p + marker_r.apply(self.mount_translation))
+        if not np.isfinite(body_p).all():
+            raise ValueError("Nonfinite transformed position")
+        body_q = (self.world_rotation * marker_r * self.mount_rotation).as_quat()
+        result = PoseStamped()
+        result.header.frame_id = self.world_frame
+        result.header.stamp = stamp
+        position, orientation = result.pose.position, result.pose.orientation
+        position.x, position.y, position.z = map(float, body_p)
+        orientation.x, orientation.y, orientation.z, orientation.w = map(float, body_q)
+        self.last_stamp_ns = stamp_ns
+        return result
+
+
+class VisionAdapter(Node):
+    def __init__(self):
+        super().__init__("vision_adapter")
+        readonly = ParameterDescriptor(read_only=True)
+
+        def param(name, default):
+            return self.declare_parameter(name, default, readonly).value
+
+        raw_topic = param("raw_pose_topic", "/vrpn_mocap/MCServer/pose_id_5")
+        mavros_ns = param("mavros_ns", "/mavros").rstrip("/")
+        self.confirmed = param("calibration_confirmed", False)
+        self.converter = PoseConverter(
+            param("raw_frame", "world"), param("world_frame", "world"),
+            param("position_scale", 1.0),
+            param("world_from_mocap_xyz_m", [0.0, 0.0, 0.0]),
+            param("world_from_mocap_xyzw", [0.0, 0.0, 0.0, 1.0]),
+            param("marker_from_body_xyz_m", [0.0, 0.0, 0.0]),
+            param("marker_from_body_xyzw", [0.0, 0.0, 0.0, 1.0]),
+            param("max_age_s", 0.2))
+        self.pose_pub = self.create_publisher(PoseStamped, "prometheus/vision_pose", 1)
+        self.mavros_pub = self.create_publisher(PoseStamped, mavros_ns + "/vision_pose/pose", 1)
+        self.create_subscription(PoseStamped, raw_topic, self.on_pose, qos_profile_sensor_data)
+        if not self.confirmed:
+            self.get_logger().info("Pose forwarding disabled until calibration_confirmed is set at startup")
+
+    def on_pose(self, msg):
+        if not self.confirmed:
+            return
+        try:
+            pose = self.converter.convert(msg, self.get_clock().now().nanoseconds)
+        except ValueError as error:
+            self.get_logger().warning(str(error), throttle_duration_sec=3.0)
+            return
+        self.pose_pub.publish(pose)
+        self.mavros_pub.publish(pose)
+
+
+if __name__ == "__main__":
+    rclpy.init()
+    node = VisionAdapter()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()

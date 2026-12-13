@@ -1,0 +1,34 @@
+/uav1/vision_adapter:
+  ros__parameters:
+    raw_pose_topic: /vrpn_mocap/MCServer/pose_id_5
+    mavros_ns: /mavros
+    raw_frame: world
+    world_frame: world
+    # Measure against a known distance before enabling forwarding.
+    calibration_confirmed: false
+    position_scale: 1.0
+    world_from_mocap_xyz_m: [0.0, 0.0, 0.0]
+    world_from_mocap_xyzw: [0.0, 0.0, 0.0, 1.0]
+    marker_from_body_xyz_m: [0.0, 0.0, 0.0]
+    marker_from_body_xyzw: [0.0, 0.0, 0.0, 1.0]
+    max_age_s: 0.2
+/uav1/vehicle_adapter:
+  ros__parameters:
+    mavros_ns: /mavros
+    mavros_frame: map
+    world_frame: world
+    world_alignment_confirmed: false
+    allow_output: false
+/uav1/position_controller:
+  ros__parameters:
+    # Bench examples. Replace with measured airframe values before flight.
+    quad_mass: 1.0
+    hover_throttle: 0.5
+    tilt_angle_max_deg: 8.0
+    kp_xy: 0.7
+    kv_xy: 1.2
+    ki_xy: 0.02
+    kp_z: 1.4
+    kv_z: 1.5
+    ki_z: 0.10
+    adaptive_thrust: false
