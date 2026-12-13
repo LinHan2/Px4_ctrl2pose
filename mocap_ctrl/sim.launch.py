@@ -58,10 +58,11 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument("rviz", default_value="true"),
         DeclareLaunchArgument("vision_source", default_value="sih"),
-        # SIH identified about 20 m/s² per unit collective near hover.
+        # SIH 模型在悬停附近每单位归一化推力约产生 20 m/s² 的比力，对应悬停油门约 0.49。
         DeclareLaunchArgument("hover_throttle", default_value="0.49"),
         DeclareLaunchArgument("adaptive_thrust", default_value="false"),
         DeclareLaunchArgument("thrust_delay_s", default_value="0.04"),
+        # 仿真使用单独的 ROS 域并限制在本机，观察话题的终端也需使用相同的域。
         SetEnvironmentVariable("ROS_DOMAIN_ID", "59"),
         SetEnvironmentVariable("ROS_LOCALHOST_ONLY", "1"),
         SetEnvironmentVariable("ROS_LOG_DIR", str(workspace / "log/ros")),

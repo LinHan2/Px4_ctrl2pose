@@ -58,6 +58,7 @@ bool PositionPid::observe_acceleration(double stamp_s, double body_accel_z)
   }
   latest_acceleration_stamp_ = stamp_s;
 
+  // 从 IMU 时间回推推力响应延迟，在容差内选最近的已发送油门。每条油门记录最多配对一次。
   const double command_stamp = stamp_s - gains_.thrust_delay_s;
   const double tolerance = gains_.thrust_sample_tolerance_s;
   while (!thrust_samples_.empty() && thrust_samples_.front().stamp_s < command_stamp - tolerance) {
@@ -83,14 +84,14 @@ bool PositionPid::observe_acceleration(double stamp_s, double body_accel_z)
   thrust_samples_.erase(thrust_samples_.begin(), std::next(nearest));
   const double predicted_acceleration = throttle * thrust_to_acceleration_;
   const double innovation = body_accel_z - predicted_acceleration;
-  // MAVLink encodes normalized thrust as float32, including the lower rail.
+  // MAVLink 用 float32 编码归一化油门，下限也按线上精度比较，以便排除饱和样本。
   if (throttle <= static_cast<float>(min_throttle) || throttle >= max_throttle ||
     std::abs(innovation) > 0.4 * gravity_m_s2)
   {
     return false;
   }
 
-  // Scalar recursive least squares, using the delayed applied command as the regressor.
+  // 用标量递推最小二乘估计 f_z ≈ k·u 的系数 k，u 取配对的油门，f_z 取 IMU 比力。
   const double denominator = forgetting_factor + thrust_covariance_ * throttle * throttle;
   const double gain = thrust_covariance_ * throttle / denominator;
   thrust_to_acceleration_ = std::clamp(
@@ -121,6 +122,7 @@ AttitudeTarget PositionPid::update(const State & state, const Reference & refere
     reset();
   }
 
+  // 仅在 OFFBOARD 且靠近目标时逐轴积分。某轴离开误差窗口时清零该轴，避免积累大偏差。
   const Eigen::Vector3d integration_start_error{0.2, 0.2, 0.5};
   for (int axis = 0; axis < 3; ++axis) {
     position_error[axis] = std::clamp(position_error[axis], -3.0, 3.0);
@@ -134,6 +136,7 @@ AttitudeTarget PositionPid::update(const State & state, const Reference & refere
     }
   }
 
+  // 在世界系叠加轨迹加速度前馈和位置、速度、积分反馈，再加上抵消重力所需的向上推力。
   const Eigen::Vector3d desired_acceleration =
     reference.acceleration + gains_.kp.cwiseProduct(position_error) +
     gains_.kv.cwiseProduct(velocity_error) + gains_.ki.cwiseProduct(integral_);
@@ -146,17 +149,19 @@ AttitudeTarget PositionPid::update(const State & state, const Reference & refere
   } else {
     force *= std::clamp(force.z(), minimum_vertical_force, 2.0 * hover_force) / force.z();
   }
+  // 一起缩放水平合力的两个分量，使合力与竖直方向的夹角满足总倾角限制。
   const double horizontal_limit = force.z() * std::tan(gains_.tilt_max_rad);
   const double horizontal_force = std::hypot(force.x(), force.y());
   if (horizontal_force > horizontal_limit) {
     force.head<2>() *= horizontal_limit / horizontal_force;
   }
 
-  // The desired body +Z lies along the force; the horizontal projection of +X sets heading.
+  // 目标机体 +Z 沿期望合力，+X 的水平投影沿目标航向。叉乘得到右手机体系的三个轴。
   const Eigen::Vector3d body_z = force.normalized();
   const Eigen::Vector3d heading_left{-std::sin(reference.yaw), std::cos(reference.yaw), 0.0};
   const Eigen::Vector3d body_x = heading_left.cross(body_z).normalized();
   const Eigen::Vector3d body_y = body_z.cross(body_x);
+  // 姿态尚在跟踪时，油门按期望合力在当前机体 +Z 上的投影计算。
   const double body_thrust = force.dot(state.attitude * Eigen::Vector3d::UnitZ());
   const double throttle = std::clamp(
     body_thrust / (gains_.mass_kg * thrust_to_acceleration_), min_throttle, max_throttle);

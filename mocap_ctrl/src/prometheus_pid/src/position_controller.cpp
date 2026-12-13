@@ -147,6 +147,7 @@ private:
 
   void clear_target()
   {
+    // 一并清除目标、位置积分和待配对样本。状态恢复后需收到新任务，才会重新发布姿态。
     reference_.reset();
     pid_.reset();
     pid_.clear_thrust_samples();
@@ -184,7 +185,7 @@ private:
 
   bool can_estimate_thrust() const
   {
-    // Close to level, body-Z specific force is a useful measure of thrust per unit mass.
+    // 只在接近水平的离地飞行中辨识推力。机体 +Z 在世界 +Z 上的投影等于倾角余弦。
     constexpr double min_vertical_alignment = 0.9659258262890683;  // cos(15 degrees)
     const auto now_steady = Clock::now();
     return reference_ && armed_ && airborne_ && state_is_fresh(now_steady) && state_->offboard &&
@@ -194,6 +195,7 @@ private:
 
   bool stamp_is_fresh(const builtin_interfaces::msg::Time & stamp) const
   {
+    // 油门与 IMU 的采样年龄使用 ROS 时间。飞行状态的接收超时和 PID 步长使用单调时钟。
     if (stamp.sec < 0 || (stamp.sec == 0 && stamp.nanosec == 0)) {
       return false;
     }
@@ -217,6 +219,7 @@ private:
       return;
     }
 
+    // 悬停以收到任务时的位置和航向为基准。MOVE 替换目标，TRAJECTORY 还提供速度和加速度前馈。
     Reference target{
       state_->position, Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), state_->yaw
     };

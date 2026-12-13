@@ -105,11 +105,12 @@ void VRPN_CALLBACK Tracker::HandlePose(void * data, const vrpn_TRACKERCB tracker
   auto pub = tracker->GetOrCreatePublisher<PoseStamped>(
     static_cast<size_t>(tracker_pose.sensor), "pose", &tracker->pose_pubs_);
 
-  // populate message
+  // 时间戳取自接收节点处理报告的时刻；frame_id 只为原始坐标命名。
   PoseStamped msg;
   msg.header.frame_id = tracker->frame_id_;
   msg.header.stamp = tracker->get_clock()->now();
 
+  // 原样保留 CMTracker 的位置数值与轴向。真机链路在 vision_adapter 中统一换算为米。
   msg.pose.position.x = tracker_pose.pos[0];
   msg.pose.position.y = tracker_pose.pos[1];
   msg.pose.position.z = tracker_pose.pos[2];
@@ -139,6 +140,8 @@ void VRPN_CALLBACK Tracker::HandleTwist(void * data, const vrpn_TRACKERVELCB tra
   msg.twist.linear.y = tracker_twist.vel[1];
   msg.twist.linear.z = tracker_twist.vel[2];
 
+  // VRPN 用 xyzw 表示一段时间内的旋转增量；Eigen 构造器按 wxyz 取值。
+  // 轴角除以报告给出的时间间隔，得到角速度（rad/s）。
   const Eigen::Quaterniond quat(
     tracker_twist.vel_quat[3], tracker_twist.vel_quat[0], tracker_twist.vel_quat[1],
     tracker_twist.vel_quat[2]);

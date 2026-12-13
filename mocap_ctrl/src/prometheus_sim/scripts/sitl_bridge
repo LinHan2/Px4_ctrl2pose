@@ -39,6 +39,7 @@ def pose_rotation(quaternion):
 
 def from_px4_attitude(wxyz):
     w, x, y, z = wxyz
+    # 从右向左依次把机体 FLU 转为 FRD、按 PX4 姿态转到世界 NED，再转到 ROS 的 ENU。
     return WORLD_ROTATION * Rotation.from_quat([x, y, z, w]) * BODY_ROTATION
 
 
@@ -60,6 +61,7 @@ class SitlBridge(Node):
         if self.vision_source not in {"sih", "topic", "disabled"}:
             raise ValueError("vision_source must be sih, topic or disabled")
 
+        # 控制器使用 PX4 的估计状态。另一个端口接收 SIH 物理模型真值，供演示独立验收。
         self.px4 = mavutil.mavlink_connection(
             "udpin:127.0.0.1:14540", source_system=245, source_component=191
         )
@@ -136,7 +138,7 @@ class SitlBridge(Node):
                     self.controlling = True
                 self.mode, self.armed = mode, armed
             elif kind == "PARAM_VALUE" and msg.param_id == "SYS_AUTOSTART":
-                # Verify the built-in SIH quadrotor airframe before sending vehicle commands.
+                # PX4 把整型参数按原始位写入浮点字段，需还原位模式才能识别 SIH 机型。
                 if (
                     msg.param_type == mavutil.mavlink.MAV_PARAM_TYPE_INT32
                     and struct.unpack("<i", struct.pack("<f", msg.param_value))[0] == SIH_QUAD_AUTOSTART
@@ -160,7 +162,7 @@ class SitlBridge(Node):
                     self.orientation_at = now
             elif kind == "HIGHRES_IMU" and msg.fields_updated & IMU_ACCEL_UPDATED == IMU_ACCEL_UPDATED:
                 if np.isfinite([msg.xacc, msg.yacc, msg.zacc]).all():
-                    # Retain only the newest valid sample when multiple packets arrive in one tick.
+                    # 一次轮询可能积压多帧，只上报最新有效样本，并在接收时打戳。
                     latest_imu = msg, self.get_clock().now().to_msg()
             elif (
                 kind == "EXTENDED_SYS_STATE"
@@ -181,7 +183,7 @@ class SitlBridge(Node):
         imu = Imu()
         imu.header = Header(stamp=stamp, frame_id=BODY_FRAME)
         imu.orientation_covariance[0] = -1.0
-        # HIGHRES_IMU is body FRD. Preserve specific force when rotating into FLU.
+        # 将加速度计比力从机体 FRD 转到 FLU，水平静止时 Z 分量约为 +g。
         set_xyz(imu.linear_acceleration, BODY_ROTATION.apply([sample.xacc, sample.yacc, sample.zacc]))
         gyro = [sample.xgyro, sample.ygyro, sample.zgyro]
         if sample.fields_updated & IMU_GYRO_UPDATED == IMU_GYRO_UPDATED and np.isfinite(gyro).all():
@@ -204,6 +206,7 @@ class SitlBridge(Node):
         latitude = math.radians(latest.lat * 1e-7)
         longitude = math.radians(latest.lon * 1e-7)
         height = latest.alt * 0.001
+        # 用首帧建立仿真真值的局部原点，经纬度差按该纬度近似换算为东、北方向的米数。
         if self.datum is None:
             self.datum = latitude, longitude, height
         lat0, lon0, height0 = self.datum
@@ -224,8 +227,8 @@ class SitlBridge(Node):
             self.get_logger().info("Receiving independent SIH ground truth.")
         if self.vision_source == "sih" and self.connected(time.monotonic()):
             ned = WORLD_ROTATION.apply(position)
-            # SIH supplies an independent, quantized ground-truth velocity in NED cm/s.
-            # The external PoseStamped input is handled separately and never invents velocity.
+            # SIH 同时提供 NED 速度（cm/s），作为模拟视觉里程计时按 m/s 发送。
+            # 外部 PoseStamped 只提供位姿，由 on_vision_topic 发送位姿观测。
             now = self.get_clock().now().nanoseconds
             self.px4.mav.odometry_send(
                 now // 1_000,
@@ -318,6 +321,7 @@ class SitlBridge(Node):
             0.0, 0.0, 0.0,
             throttle,
         )
+        # 回报桥接实际发送的设定值及其任务编号、发送时刻，供推力估计与 IMU 样本配对。
         self.applied_pub.publish(AttitudeTarget(
             header=Header(stamp=self.get_clock().now().to_msg(), frame_id=reference.header.frame_id),
             roll=reference.roll, pitch=reference.pitch, yaw=reference.yaw, throttle=throttle,
@@ -361,6 +365,7 @@ class SitlBridge(Node):
         odom.header = state.header
         odom.child_frame_id = BODY_FRAME
         set_pose(odom.pose.pose, self.position, self.rotation)
+        # Odometry 的 twist 使用 child_frame_id，须先将 ENU 线速度转到机体 FLU。
         set_xyz(odom.twist.twist.linear, self.rotation.inv().apply(self.velocity))
         set_xyz(odom.twist.twist.angular, self.angular_velocity)
         self.odom_pub.publish(odom)

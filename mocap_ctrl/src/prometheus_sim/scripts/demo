@@ -67,6 +67,7 @@ class Demo(Node):
 
     def wait_for(self, description, predicate, timeout, hold=0.0):
         end = time.monotonic() + timeout
+        # 状态过期或条件中断就重新计时，避免一次短暂进入容差范围便判定成功。
         first_match = None
         while time.monotonic() < end:
             rclpy.spin_once(self, timeout_sec=0.1)
@@ -97,6 +98,7 @@ class Demo(Node):
         )
         x, y, z = self.state.position
         truth_x, truth_y, truth_z = self.truth
+        # 分别在估计和真值的起飞位置上加同一 ENU 位移，使跟踪误差不受初始原点偏差影响。
         yaw = float(self.state.attitude[2])
         hover = [x, y, z + self.height]
         waypoint = [x + 0.60, y + 0.40, hover[2]]

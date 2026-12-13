@@ -50,6 +50,7 @@ Client::Client(const std::string & name)
   }
 
   this->declare_parameter("multi_sensor", false);
+  // refresh_freq 用于发现新 tracker，update_freq 用于读取已到达的报告；实际采样率由动捕端决定。
   const double refresh_freq = this->declare_parameter("refresh_freq", 1.);
   refresh_timer_ =
     this->create_wall_timer(1s / refresh_freq, std::bind(&Client::RefreshConnection, this));

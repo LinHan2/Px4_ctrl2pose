@@ -120,7 +120,8 @@ public:
       pubs->resize(sensor_idx + 1);
     }
 
-    // create publisher if needed
+    // CMTracker 可以用同一个 tracker 上报多个刚体。开启 multi_sensor 时，
+    // ID 5 的刚体首次上报位姿才会创建 pose_id_5 话题。
     const std::string sensor_channel =
       multi_sensor_ ? channel + "_id_" + std::to_string(sensor_idx): channel;
     if (!pubs->at(sensor_idx)) {

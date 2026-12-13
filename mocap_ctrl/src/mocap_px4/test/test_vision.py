@@ -72,3 +72,19 @@ def test_drops_wrong_frame_nonfinite_position_and_invalid_rotation():
     with pytest.raises(ValueError):
         converter.convert(msg, 5_000_000_000)
     converter.convert(sample(), 5_000_000_000)
+
+
+@pytest.mark.parametrize(('setting', 'value'), [
+    ('position_scale', 0.0),
+    ('world_from_mocap_xyzw', [0.0, 0.0, 0.0, 0.0]),
+    ('marker_from_body_xyz_m', [0.0, float('nan'), 0.0]),
+    ('max_age_s', -1.0),
+])
+def test_invalid_airframe_calibration_fails_at_startup(setting, value):
+    config = dict(raw_frame='tracker', world_frame='world', position_scale=0.001,
+                  world_from_mocap_xyz_m=[0.0, 0.0, 0.0], world_from_mocap_xyzw=[0, 0, 0, 1],
+                  marker_from_body_xyz_m=[0.0, 0.0, 0.0], marker_from_body_xyzw=[0, 0, 0, 1],
+                  max_age_s=0.2)
+    config[setting] = value
+    with pytest.raises(ValueError):
+        adapter.PoseConverter(**config)

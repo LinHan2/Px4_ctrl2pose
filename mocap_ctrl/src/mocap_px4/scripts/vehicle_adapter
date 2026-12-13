@@ -100,6 +100,7 @@ class VehicleAdapter(Node):
             self.check_session(self.make_state())
 
     def fresh(self, key, timeout):
+        # 以消息头的 ROS 时间计算年龄，重复收到同一帧也会到期。
         msg = self.inputs.get(key)
         if msg is None:
             return None
@@ -119,14 +120,17 @@ class VehicleAdapter(Node):
         pose = self.fresh('pose', 0.3)
         velocity = self.fresh('velocity', 0.3)
         vision = self.fresh('vision', 0.3)
+        # MAVROS 2.16.0 的 velocity_local 默认标记为 base_link；此时拒绝整帧，详见 JETSON.md。
         if (pose is None or not pose_ok(pose, self.mavros_frame) or velocity is None
                 or velocity.header.frame_id != self.mavros_frame
                 or not all(map(math.isfinite, xyz(velocity.twist.linear)))):
             return state
+        # 外环使用 MAVROS 的位置和世界系速度。此处直接沿用其分量，实际输出前需确认 map 与 world 对齐。
         state.position = xyz(pose.pose.position)
         state.velocity = xyz(velocity.twist.linear)
         state.attitude_q = pose.pose.orientation
         state.attitude = angles(state.attitude_q)
+        # 动捕仍有新帧只是条件之一。飞控估计也须有效，位置和速度采样时刻最多相差 100 ms。
         state.odom_valid = (state.connected and est is not None and estimate_ok(est)
                             and vision is not None and pose_ok(vision, self.world)
                             and abs(stamp_ns(pose) - stamp_ns(velocity)) <= 100_000_000)
@@ -135,6 +139,7 @@ class VehicleAdapter(Node):
     def revoke(self, reason):
         if self.enabled_at is not None:
             self.get_logger().warning('Setpoint output stopped: ' + reason)
+        # 清掉本次授权的任务编号。定位恢复后，先前任务的姿态输出仍会被丢弃。
         self.enabled_at = self.last_output = self.trajectory_deadline = None
         self.accepted_ids.clear()
         self.in_offboard = False
@@ -142,6 +147,7 @@ class VehicleAdapter(Node):
     def check_session(self, state):
         if self.enabled_at is None:
             return False
+        # 会话超时按本机单调时钟计时，避免受 ROS 时间校正影响。
         now = monotonic()
         if not state.armed or not state.odom_valid:
             self.revoke('flight state invalid or vehicle disarmed')
@@ -177,6 +183,7 @@ class VehicleAdapter(Node):
 
     def command(self, msg):
         if msg.agent_cmd == UAVCommand.LAND or msg.control_level == UAVCommand.EXIT_ABSOLUTE_CONTROL:
+            # LAND 在这里撤销输出并清除外环目标。飞控的降落模式由飞手选择。
             self.revoke('LAND or control release')
             self.command_pub.publish(UAVCommand(agent_cmd=UAVCommand.LAND))
             return
@@ -198,12 +205,14 @@ class VehicleAdapter(Node):
         if enabled:
             if stamp_ns(msg) <= self.enabled_at:
                 return
+            # 切入 OFFBOARD 前只接收授权后的一条当前位置悬停任务，用它建立姿态设定点流。
             if not self.in_offboard and (self.accepted_ids
                                          or msg.agent_cmd != UAVCommand.CURRENT_POS_HOVER):
                 return
             if msg.agent_cmd == UAVCommand.MOVE and msg.move_mode == UAVCommand.TRAJECTORY:
                 if self.trajectory_deadline is None:
                     self.accepted_ids.clear()
+                # 从任务时间戳起算 0.30 秒，传输耗时已占用的部分要从剩余期限中扣除。
                 self.trajectory_deadline = monotonic() + (stamp_ns(msg) + 300_000_000 - now) / 1e9
             else:
                 self.trajectory_deadline = None
@@ -216,8 +225,7 @@ class VehicleAdapter(Node):
         if self.enabled_at is None or not self.check_session(self.make_state()):
             return
         stamp = stamp_ns(msg)
-        # A fast reference stream can advance one command while the PID is computing.
-        # Accept fresh outputs from this authorized session, including that in-flight command.
+        # 连续轨迹更新可能先于 PID 计算完成。按本次授权的近期编号和输出时间戳匹配计算结果。
         if (msg.command_id not in self.accepted_ids
                 or msg.header.frame_id != self.world
                 or stamp <= max(self.last_target_stamp, self.enabled_at)
@@ -229,6 +237,7 @@ class VehicleAdapter(Node):
             return
         target = MavAttitude()
         target.header = msg.header
+        # MAVROS 接收 ROS 侧的 ENU/FLU 姿态与归一化推力，角速度字段通过掩码禁用。
         target.orientation = quaternion(msg.roll, msg.pitch, msg.yaw)
         target.type_mask = target.IGNORE_ROLL_RATE | target.IGNORE_PITCH_RATE | target.IGNORE_YAW_RATE
         target.thrust = msg.throttle

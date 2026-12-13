@@ -25,6 +25,7 @@ struct Gains
 
 struct State
 {
+  // 位置和速度在 ENU 世界系中表达，单位分别为 m 和 m/s。attitude 将机体 FLU 向量旋转到 ENU。
   Eigen::Vector3d position;
   Eigen::Vector3d velocity;
   Eigen::Quaterniond attitude;
@@ -34,6 +35,7 @@ struct State
 
 struct Reference
 {
+  // 三个向量依次为 ENU 下的位置、速度和加速度。yaw 是绕世界 +Z 的航向角，单位为 rad。
   Eigen::Vector3d position;
   Eigen::Vector3d velocity;
   Eigen::Vector3d acceleration;
@@ -55,7 +57,7 @@ public:
   void reset();
   AttitudeTarget update(const State & state, const Reference & reference, double dt_s);
 
-  // Both timestamps must be on the same clock. The IMU value is FLU specific force in m/s².
+  // 两种样本共用同一时钟。IMU 输入为机体 FLU 的 Z 轴比力（m/s²），水平静置时约为 +g。
   void record_applied_throttle(double stamp_s, double throttle);
   bool observe_acceleration(double stamp_s, double body_accel_z);
   void clear_thrust_samples();

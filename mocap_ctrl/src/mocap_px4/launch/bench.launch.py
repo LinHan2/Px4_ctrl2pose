@@ -26,5 +26,6 @@ def generate_launch_description():
              output='screen', parameters=[config]),
         Node(package='prometheus_pid', executable='position_controller', namespace='uav1',
              output='screen', parameters=[config],
+             # 外部指令先经 vehicle_adapter 校验，位置控制器只订阅其转发的指令。
              remappings=[('prometheus/command', 'prometheus/controller_command')]),
     ])

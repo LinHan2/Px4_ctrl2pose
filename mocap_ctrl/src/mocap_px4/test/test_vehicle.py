@@ -60,15 +60,15 @@ def enable(node):
     return node.enable(SetBool.Request(data=True), SetBool.Response()).success
 
 
-def command(node, command_id, kind=UAVCommand.CURRENT_POS_HOVER, mode=UAVCommand.XYZ_POS):
+def command(node, command_id, kind=UAVCommand.CURRENT_POS_HOVER, mode=UAVCommand.XYZ_POS, stamp=None):
     cmd = UAVCommand(command_id=command_id, agent_cmd=kind, move_mode=mode)
     cmd.header.frame_id = 'world'
-    cmd.header.stamp = node.get_clock().now().to_msg()
+    cmd.header.stamp = node.get_clock().now().to_msg() if stamp is None else stamp
     node.command(cmd)
 
 
-def output(node, command_id):
-    msg = AttitudeTarget(command_id=command_id, yaw=0.5, throttle=0.45)
+def output(node, command_id, throttle=0.45):
+    msg = AttitudeTarget(command_id=command_id, yaw=0.5, throttle=throttle)
     msg.header.frame_id = 'world'
     msg.header.stamp = node.get_clock().now().to_msg()
     node.attitude(msg)
@@ -157,3 +157,56 @@ def test_estimate_loss_and_land_revoke_output(node):
     assert node.command_pub.messages[-1].agent_cmd == UAVCommand.LAND
     output(node, 5)
     assert node.enabled_at is None and len(node.setpoint_pub.messages) == 2
+
+
+def test_stale_and_out_of_order_commands_are_not_forwarded(node):
+    update_inputs(node)
+    command(node, 10)
+    stale = node.get_clock().now().to_msg()
+    stale.sec -= 1
+    command(node, 11, stamp=stale)
+    command(node, 10)
+    command(node, 9)
+    assert [msg.command_id for msg in node.command_pub.messages] == [10]
+    command(node, 11)
+    assert [msg.command_id for msg in node.command_pub.messages] == [10, 11]
+
+
+def test_posctl_handover_expires_even_with_fresh_output(node, monkeypatch):
+    now = 100.0
+    monkeypatch.setattr(vehicle, 'monotonic', lambda: now)
+    update_inputs(node)
+    node.allow_output = node.aligned = True
+    node.setpoint_pub = Recorder()
+    assert enable(node)
+    command(node, 1)
+    now = 109.9
+    output(node, 1)
+    assert len(node.setpoint_pub.messages) == 1
+    now = 110.0
+    output(node, 1)
+    assert node.enabled_at is None and len(node.setpoint_pub.messages) == 1
+
+
+def test_fcu_disconnect_and_reconnect_require_new_authorization(node):
+    start_session(node)
+    heartbeat = State(connected=False, armed=True, mode='OFFBOARD')
+    heartbeat.header.stamp = node.get_clock().now().to_msg()
+    node.receive('heartbeat', heartbeat)
+    assert not node.make_state().connected and node.enabled_at is None
+    update_inputs(node)
+    assert node.make_state().odom_valid
+    output(node, 1)
+    assert len(node.setpoint_pub.messages) == 1
+    assert enable(node)
+    command(node, 2)
+    output(node, 2)
+    assert len(node.setpoint_pub.messages) == 2
+
+
+def test_throttle_out_of_range_revokes_session(node):
+    start_session(node)
+    output(node, 1, throttle=1.1)
+    assert node.enabled_at is None
+    output(node, 1)
+    assert len(node.setpoint_pub.messages) == 1

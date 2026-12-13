@@ -7,6 +7,7 @@
 - 订阅 body5、核对原始数据单位和在 RViz2 中查看刚体，见 [动捕接收说明](MOCAP.md)。
 - 在工作站运行位置外环、PX4 SITL 和 RViz2，见 [本机仿真说明](SIMULATION.md)。
 - 在 Jetson 上接线、配置 MAVROS 和验收 PX4 外部定位融合，见 [Jetson 联调说明](JETSON.md)。本页给出构建、台架启动与实机交接步骤。
+- GitHub 尚未同步或实验室只能通过有线网传文件时，可从[工作站导出 Git bundle](JETSON.md#把已提交的源码送到-jetson)，在 Jetson 取得相同提交。
 
 | 路径 | 用途 |
 | --- | --- |
@@ -83,7 +84,7 @@ colcon test-result --verbose
 先用这架飞机实测的质量、悬停油门、控制增益与倾角限制替换台架示例值，并验收 PX4 自身定点、遥控接管和 Offboard 失联保护。实机桥接目前使用固定推力模型；其输入没有实现在线辨识所需的真机油门回传与同步 IMU。 [PX4 Offboard](https://docs.px4.io/v1.16/en/flight_modes/offboard) · [PX4 失效保护](https://docs.px4.io/v1.16/en/config/safety)
 
 - 在不同方向和航向手搬飞机，核实 MAVROS 的 map 与标定 world 具有相同原点、轴向及航向。确认后可在机体专用配置中设置 `world_alignment_confirmed: true`。实际送姿态还需设置 `allow_output: true` 并重启节点。
-- 飞手负责模式、起降与解锁。设计的首次交接从已验证的 PX4 POSCTL 悬停开始。适配器提供 `/uav1/vehicle_adapter/enable_output`（std_srvs/srv/SetBool）。打开后需在 10 秒内发送新的 CURRENT_POS_HOVER，待设定点流建立后由飞手切换 OFFBOARD。此后接受定点或带位置、速度、加速度的轨迹参考。轨迹参考超过 0.30 秒未更新即撤销输出。
+- 飞手负责模式、起降与解锁。设计的首次交接从已验证的 PX4 POSCTL 悬停开始。适配器提供 `/uav1/vehicle_adapter/enable_output`（std_srvs/srv/SetBool）。从授权开始计时，发送新的 CURRENT_POS_HOVER、建立设定点流和飞手切换 OFFBOARD 都应在同一 10 秒窗口内完成。此后接受定点或带位置、速度、加速度的轨迹参考。轨迹参考超过 0.30 秒未更新即撤销输出。
 - 撤销服务、离开 OFFBOARD、状态/姿态输出超时或 LAND 指令都会停止外部输出。LAND 在本接口中用于释放外部控制；实际降落需由飞手选择 PX4 降落模式。恢复时重新授权并发送新任务。
 
 现有验证覆盖本机 Humble 构建、控制律/适配器单元测试及合成数据经过真实 ROS 2 节点的监看流程。Jetson 实机的定位融合、输出方向和空中交接需要逐机验收。

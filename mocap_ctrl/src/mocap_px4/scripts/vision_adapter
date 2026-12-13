@@ -48,6 +48,7 @@ class PoseConverter:
         self.last_now_ns = 0
 
     def convert(self, msg, now_ns):
+        # ROS 时钟回拨时重置上一帧的时间戳。随后继续检查新帧的时效和先后顺序。
         if now_ns < self.last_now_ns:
             self.last_stamp_ns = 0
         self.last_now_ns = now_ns
@@ -58,9 +59,11 @@ class PoseConverter:
         if stamp_ns <= self.last_stamp_ns or not 0 <= now_ns - stamp_ns <= self.max_age_ns:
             raise ValueError("Missing, duplicate, out-of-order, future or stale pose stamp")
         p, q = msg.pose.position, msg.pose.orientation
+        # 比例系数把动捕原始位置换算成米。两组外参的平移分量已经是米。
         marker_p = vector([p.x, p.y, p.z], 3) * self.scale
         marker_r = rotation([q.x, q.y, q.z, q.w])
         # T_world_body = T_world_mocap * T_mocap_marker * T_marker_body.
+        # 安装偏移用标记刚体坐标表示，要先随标记旋转，再将机体原点变换到 ENU 世界系。
         body_p = self.world_translation + self.world_rotation.apply(
             marker_p + marker_r.apply(self.mount_translation))
         if not np.isfinite(body_p).all():
@@ -68,6 +71,7 @@ class PoseConverter:
         body_q = (self.world_rotation * marker_r * self.mount_rotation).as_quat()
         result = PoseStamped()
         result.header.frame_id = self.world_frame
+        # 保留输入帧的时间戳，供下游判断这次动捕观测的时效。
         result.header.stamp = stamp
         position, orientation = result.pose.position, result.pose.orientation
         position.x, position.y, position.z = map(float, body_p)

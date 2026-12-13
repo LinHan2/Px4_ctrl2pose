@@ -4,11 +4,14 @@
     mavros_ns: /mavros
     raw_frame: world
     world_frame: world
-    # Measure against a known distance before enabling forwarding.
+    # 根据已知位移核实原始单位并完成坐标系标定。确认标定后才会转发位姿。
     calibration_confirmed: false
+    # 每个动捕位置单位对应的米数。输入为米时取 1.0，为毫米时取 0.001。
     position_scale: 1.0
+    # 动捕系在 ENU 世界系中的位姿。下列平移均以米计，四元数均按 x、y、z、w 排列。
     world_from_mocap_xyz_m: [0.0, 0.0, 0.0]
     world_from_mocap_xyzw: [0.0, 0.0, 0.0, 1.0]
+    # 机体 FLU 坐标系在标记刚体系中的安装位姿。
     marker_from_body_xyz_m: [0.0, 0.0, 0.0]
     marker_from_body_xyzw: [0.0, 0.0, 0.0, 1.0]
     max_age_s: 0.2
@@ -17,11 +20,12 @@
     mavros_ns: /mavros
     mavros_frame: map
     world_frame: world
+    # map 与 world 共用原点和轴向时可确认对齐。实际转发还要求运行时授权。
     world_alignment_confirmed: false
     allow_output: false
 /uav1/position_controller:
   ros__parameters:
-    # Bench examples. Replace with measured airframe values before flight.
+    # 台架示例参数，实机控制使用本机标定值。
     quad_mass: 1.0
     hover_throttle: 0.5
     tilt_angle_max_deg: 8.0
